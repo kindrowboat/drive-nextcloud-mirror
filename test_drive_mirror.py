@@ -1,9 +1,12 @@
 import json
 import tempfile
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+
+from datetime import timedelta
 
 from drive_mirror import (
     DriveApi,
@@ -165,7 +168,7 @@ class LocalStateTests(unittest.TestCase):
                 self.start_count += 1
                 return f"start-{self.start_count}"
 
-            def changes_since(self, token):
+            def changes_since(self, token, ignore_between=None):
                 if token == "start-1":
                     return "after-change", True
                 return token, False
@@ -237,7 +240,7 @@ class LocalStateTests(unittest.TestCase):
             def get_start_page_token(self):
                 return "start"
 
-            def changes_since(self, token):
+            def changes_since(self, token, ignore_between=None):
                 return token, False
 
         class StopOnFirstWait:
@@ -293,7 +296,7 @@ class LocalStateTests(unittest.TestCase):
                 self.start_count += 1
                 return f"start-{self.start_count}"
 
-            def changes_since(self, token):
+            def changes_since(self, token, ignore_between=None):
                 return token, False
 
         class StopAfterTwoWaits:
@@ -359,6 +362,107 @@ class LocalStateTests(unittest.TestCase):
 
             self.assertEqual(sync_calls, ["start"])
             self.assertIsNone(tracker.last_change())
+
+
+class SyncEchoTests(unittest.TestCase):
+    def _api(self, changes):
+        def opener(_request, timeout):
+            return FakeResponse({"changes": changes, "newStartPageToken": "next"})
+
+        credentials = OAuthCredentials(
+            "id", "secret", "refresh", "access", datetime.max.replace(tzinfo=timezone.utc)
+        )
+        return DriveApi(credentials, opener)
+
+    def test_changes_inside_the_last_sync_are_ignored(self):
+        window = (
+            datetime(2026, 12, 8, 20, 27, 51, tzinfo=timezone.utc),
+            datetime(2026, 12, 8, 20, 30, 18, tzinfo=timezone.utc),
+        )
+        api = self._api(
+            [
+                {"fileId": "folder", "time": "2026-12-08T20:30:19.000Z"},
+                {"fileId": "trashed", "time": "2026-12-08T20:30:20.123Z"},
+            ]
+        )
+        self.assertEqual(api.changes_since("start", ignore_between=window), ("next", False))
+
+    def test_changes_after_the_last_sync_still_count(self):
+        window = (
+            datetime(2026, 12, 8, 20, 27, 51, tzinfo=timezone.utc),
+            datetime(2026, 12, 8, 20, 30, 18, tzinfo=timezone.utc),
+        )
+        api = self._api(
+            [
+                {"fileId": "echo", "time": "2026-12-08T20:30:19.000Z"},
+                {"fileId": "gemini", "time": "2026-12-08T20:31:00.000Z"},
+            ]
+        )
+        self.assertEqual(api.changes_since("start", ignore_between=window), ("next", True))
+
+    def test_changes_without_a_window_or_time_count(self):
+        self.assertEqual(
+            self._api([{"fileId": "one", "time": "2026-12-08T20:30:19Z"}]).changes_since("s"),
+            ("next", True),
+        )
+        window = (datetime.now(timezone.utc) - timedelta(minutes=1), datetime.now(timezone.utc))
+        self.assertEqual(
+            self._api([{"fileId": "no-time"}]).changes_since("s", ignore_between=window),
+            ("next", True),
+        )
+
+    def test_run_loop_passes_the_finished_sync_window_to_the_next_poll(self):
+        windows = []
+
+        class FakeApi:
+            def get_start_page_token(self):
+                return "start"
+
+            def changes_since(self, token, ignore_between=None):
+                windows.append(ignore_between)
+                # Drive reports a change only before any sync has run.
+                return token, ignore_between is None
+
+        class StopAfterTwoWaits:
+            def __init__(self):
+                self.wait_count = 0
+
+            def is_set(self):
+                return self.wait_count >= 2
+
+            def wait(self, _timeout):
+                self.wait_count += 1
+                time.sleep(0.01)  # let the next poll come due
+                return self.is_set()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            sync_calls = []
+
+            def fake_sync(_wrapper):
+                sync_calls.append("run")
+                return 0
+
+            run_loop(
+                Settings(
+                    root=directory,
+                    wrapper=directory / "wrapper",
+                    state_dir=directory / "state",
+                    config=directory / "config",
+                    poll_seconds=0.0001,
+                    debounce_seconds=0,
+                ),
+                FakeApi(),
+                PageTokenStore(directory / "state" / "page-token"),
+                LocalChangeTracker(),
+                StopAfterTwoWaits(),
+                sync_wrapper=fake_sync,
+            )
+
+        self.assertEqual(sync_calls, ["run"])
+        self.assertIsNone(windows[0])
+        started, finished = windows[-1]
+        self.assertLessEqual(started, finished)
 
 
 if __name__ == "__main__":

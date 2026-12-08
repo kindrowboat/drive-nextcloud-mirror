@@ -7,6 +7,12 @@ overlapping runs and reports when a sync is already running, so the daemon
 keeps that change queued and retries. The systemd timer remains enabled as a
 safety net.
 
+A sync's own writes don't start another sync. Local events during a sync are
+cleared when it finishes. Drive's change feed can list a sync's writes only
+after the sync has finished, so Drive changes that Google timestamps inside
+the last sync's run (give or take five seconds) are ignored. The cost: a
+Drive edit made while a sync is running waits for the timer.
+
 The Drive page token is stored under the user's state directory with
 user-only permissions. OAuth credentials are read at runtime from the
 configured rclone INI file and are never written by this program. Logs do not

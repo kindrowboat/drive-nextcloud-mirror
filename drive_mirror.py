@@ -31,6 +31,9 @@ OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 REMOTE_NAME = "gdrive_ko"
 WRAPPER_SKIPPED = 75
 EXCLUDED_NAMES = (".nextcloudsync.log", ".owncloudsync.log")
+# Drive changes Google timestamps within this margin of a sync's own run are
+# taken to be that sync's writes (allows for clock skew between T16 and Google).
+SYNC_ECHO_MARGIN = timedelta(seconds=5)
 
 
 class DriveApiError(Exception):
@@ -209,8 +212,20 @@ class DriveApi:
             raise RuntimeError("Drive did not return a start page token")
         return token
 
-    def changes_since(self, page_token: str) -> tuple[str, bool]:
+    def changes_since(
+        self,
+        page_token: str,
+        ignore_between: tuple[datetime, datetime] | None = None,
+    ) -> tuple[str, bool]:
+        """Return the next page token and whether Drive changed.
+
+        Changes whose Drive timestamp falls inside ``ignore_between`` (the
+        last sync's run, widened by SYNC_ECHO_MARGIN) don't count: Drive's
+        change feed can list a sync's own writes only after the sync has
+        finished, which would otherwise start a second, empty sync.
+        """
         changed = False
+        ignored = 0
         current_token = page_token
         while True:
             response = self._get_json(
@@ -220,13 +235,17 @@ class DriveApi:
                     "pageSize": "1000",
                     "includeRemoved": "true",
                     "restrictToMyDrive": "true",
-                    "fields": "changes(fileId),nextPageToken,newStartPageToken",
+                    "fields": "changes(fileId,time),nextPageToken,newStartPageToken",
                 },
             )
             changes = response.get("changes", [])
             if not isinstance(changes, list):
                 raise RuntimeError("Drive returned an invalid changes list")
-            changed = changed or bool(changes)
+            for change in changes:
+                if is_sync_echo(change, ignore_between):
+                    ignored += 1
+                else:
+                    changed = True
 
             next_page_token = response.get("nextPageToken")
             if next_page_token:
@@ -236,7 +255,28 @@ class DriveApi:
             new_start_token = response.get("newStartPageToken")
             if not isinstance(new_start_token, str) or not new_start_token:
                 raise RuntimeError("Drive did not return a new start page token")
+            if ignored:
+                LOG.info("Ignored %d Drive changes made by the last sync", ignored)
             return new_start_token, changed
+
+
+def is_sync_echo(
+    change: object, window: tuple[datetime, datetime] | None
+) -> bool:
+    """True if Drive timestamps the change inside the last sync's run."""
+    if window is None or not isinstance(change, dict):
+        return False
+    stamp = change.get("time")
+    if not isinstance(stamp, str):
+        return False
+    try:
+        changed_at = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if changed_at.tzinfo is None:
+        changed_at = changed_at.replace(tzinfo=timezone.utc)
+    started, finished = window
+    return started - SYNC_ECHO_MARGIN <= changed_at <= finished + SYNC_ECHO_MARGIN
 
 
 class PageTokenStore:
@@ -339,12 +379,15 @@ def run_loop(
     drive_changed_at: float | None = None
     retry_at = 0.0
     sync_backoff = 5.0
+    last_sync_window: tuple[datetime, datetime] | None = None
 
     while not stop.is_set():
         now = time.monotonic()
         if now >= next_poll:
             try:
-                page_token, changed = api.changes_since(page_token)
+                page_token, changed = api.changes_since(
+                    page_token, ignore_between=last_sync_window
+                )
                 token_store.save(page_token)
                 if changed:
                     drive_changed_at = time.monotonic()
@@ -397,8 +440,10 @@ def run_loop(
                 "Changes detected in %s; running the sync wrapper",
                 " and ".join(sources),
             )
+            sync_started = datetime.now(timezone.utc)
             result = sync_wrapper(settings.wrapper)
             if result == 0:
+                last_sync_window = (sync_started, datetime.now(timezone.utc))
                 tracker.clear()
                 drive_changed_at = None
                 retry_at = 0.0
