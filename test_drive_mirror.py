@@ -1,5 +1,4 @@
 import json
-import shlex
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -12,6 +11,7 @@ from drive_mirror import (
     OAuthCredentials,
     PageTokenStore,
     Settings,
+    WRAPPER_SKIPPED,
     is_excluded_path,
     run_loop,
     run_wrapper,
@@ -157,7 +157,7 @@ class LocalStateTests(unittest.TestCase):
 
         self.assertIsNone(tracker.last_change())
 
-    def test_drive_changes_trigger_one_sync_then_reset_the_page_token(self):
+    def test_local_and_drive_changes_trigger_one_wrapper_run(self):
         class FakeApi:
             start_count = 0
 
@@ -183,30 +183,45 @@ class LocalStateTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
-            marker = directory / "wrapper-ran"
-            wrapper = directory / "wrapper"
-            wrapper.write_text(
-                f"#!/bin/sh\nprintf x >> {shlex.quote(str(marker))}\n",
-                encoding="utf-8",
-            )
-            wrapper.chmod(0o700)
             api = FakeApi()
+            sync_calls = []
             store = PageTokenStore(directory / "state" / "page-token")
             settings = Settings(
                 root=directory,
-                wrapper=wrapper,
+                wrapper=directory / "wrapper",
                 state_dir=directory / "state",
                 config=directory / "config",
                 debounce_seconds=0,
             )
 
-            run_loop(settings, api, store, LocalChangeTracker(), StopOnFirstWait())
+            tracker = LocalChangeTracker()
+            tracker.on_any_event(
+                type(
+                    "LocalEvent",
+                    (),
+                    {
+                        "src_path": str(directory / "note.md"),
+                        "dest_path": "",
+                        "event_type": "modified",
+                        "is_directory": False,
+                    },
+                )()
+            )
 
-            self.assertEqual(marker.read_text(encoding="utf-8"), "x")
+            run_loop(
+                settings,
+                api,
+                store,
+                tracker,
+                StopOnFirstWait(),
+                sync_wrapper=lambda _wrapper: sync_calls.append("start") or 0,
+            )
+
+            self.assertEqual(sync_calls, ["start"])
             self.assertEqual(api.start_count, 2)
             self.assertEqual(store.load(), "start-2")
 
-    def test_wrapper_reports_lock_skip_to_the_daemon(self):
+    def test_wrapper_reports_lock_skip(self):
         with tempfile.TemporaryDirectory() as tmp:
             wrapper = Path(tmp) / "wrapper"
             wrapper.write_text(
@@ -215,7 +230,135 @@ class LocalStateTests(unittest.TestCase):
             )
             wrapper.chmod(0o700)
 
-            self.assertEqual(run_wrapper(wrapper), 75)
+            self.assertEqual(run_wrapper(wrapper), WRAPPER_SKIPPED)
+
+    def test_lock_skip_keeps_local_change_queued(self):
+        class FakeApi:
+            def get_start_page_token(self):
+                return "start"
+
+            def changes_since(self, token):
+                return token, False
+
+        class StopOnFirstWait:
+            def __init__(self):
+                self.stopped = False
+
+            def is_set(self):
+                return self.stopped
+
+            def wait(self, _timeout):
+                self.stopped = True
+                return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            tracker = LocalChangeTracker()
+            tracker.on_any_event(
+                type(
+                    "LocalEvent",
+                    (),
+                    {
+                        "src_path": str(directory / "note.md"),
+                        "dest_path": "",
+                        "event_type": "modified",
+                        "is_directory": False,
+                    },
+                )()
+            )
+
+            run_loop(
+                Settings(
+                    root=directory,
+                    wrapper=directory / "wrapper",
+                    state_dir=directory / "state",
+                    config=directory / "config",
+                    debounce_seconds=0,
+                ),
+                FakeApi(),
+                PageTokenStore(directory / "state" / "page-token"),
+                tracker,
+                StopOnFirstWait(),
+                sync_wrapper=lambda _wrapper: WRAPPER_SKIPPED,
+            )
+
+            self.assertIsNotNone(tracker.last_change())
+
+    def test_sync_generated_local_event_does_not_trigger_a_second_sync(self):
+        class FakeApi:
+            def __init__(self):
+                self.start_count = 0
+
+            def get_start_page_token(self):
+                self.start_count += 1
+                return f"start-{self.start_count}"
+
+            def changes_since(self, token):
+                return token, False
+
+        class StopAfterTwoWaits:
+            def __init__(self):
+                self.wait_count = 0
+                self.stopped = False
+
+            def is_set(self):
+                return self.stopped
+
+            def wait(self, _timeout):
+                self.wait_count += 1
+                self.stopped = self.wait_count >= 2
+                return self.stopped
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            tracker = LocalChangeTracker()
+            tracker.on_any_event(
+                type(
+                    "LocalEvent",
+                    (),
+                    {
+                        "src_path": str(directory / "user-change.md"),
+                        "dest_path": "",
+                        "event_type": "modified",
+                        "is_directory": False,
+                    },
+                )()
+            )
+            sync_calls = []
+
+            def fake_sync(_wrapper):
+                sync_calls.append("start")
+                tracker.on_any_event(
+                    type(
+                        "SyncEvent",
+                        (),
+                        {
+                            "src_path": str(directory / "sync-change.md"),
+                            "dest_path": "",
+                            "event_type": "modified",
+                            "is_directory": False,
+                        },
+                    )()
+                )
+                return 0
+
+            run_loop(
+                Settings(
+                    root=directory,
+                    wrapper=directory / "wrapper",
+                    state_dir=directory / "state",
+                    config=directory / "config",
+                    debounce_seconds=0,
+                ),
+                FakeApi(),
+                PageTokenStore(directory / "state" / "page-token"),
+                tracker,
+                StopAfterTwoWaits(),
+                sync_wrapper=fake_sync,
+            )
+
+            self.assertEqual(sync_calls, ["start"])
+            self.assertIsNone(tracker.last_change())
 
 
 if __name__ == "__main__":

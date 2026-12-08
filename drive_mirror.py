@@ -327,6 +327,7 @@ def run_loop(
     token_store: PageTokenStore,
     tracker: LocalChangeTracker,
     stop: threading.Event,
+    sync_wrapper: Callable[[Path], int] = run_wrapper,
 ) -> None:
     page_token = token_store.load()
     if page_token is None:
@@ -387,8 +388,16 @@ def run_loop(
             and now >= retry_at
             and now - changed_at >= settings.debounce_seconds
         ):
-            LOG.info("Changes detected; running the sync wrapper")
-            result = run_wrapper(settings.wrapper)
+            sources = []
+            if local_changed_at is not None:
+                sources.append("Nextcloud")
+            if drive_changed_at is not None:
+                sources.append("Drive")
+            LOG.info(
+                "Changes detected in %s; running the sync wrapper",
+                " and ".join(sources),
+            )
+            result = sync_wrapper(settings.wrapper)
             if result == 0:
                 tracker.clear()
                 drive_changed_at = None
